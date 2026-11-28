@@ -170,10 +170,12 @@ function isPreToken(p: SnapshotProtocol): boolean {
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const WRAPPED = /\b(wrapped|staked|staking)\b|^w(btc|eth|steth|eeth|usdc|sol|if)|^steth/i;
 const EXCHANGE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
+const BRIDGED = /\b(usdt|usdc|eth|btc)0\b/i;
+const SET_ASIDE_CATS = ['Bridge', 'Canonical Bridge', 'Liquid Staking', 'Liquid Restaking', 'Restaked BTC', 'CEX'];
 
 function rankable(p: SnapshotProtocol): boolean {
-  return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name)
-    && !WRAPPED.test(p.name) && !EXCHANGE.test(p.name);
+  return isPreToken(p) && !SET_ASIDE_CATS.includes(p.category ?? '') && !VERSIONED.test(p.name)
+    && !WRAPPED.test(p.name) && !EXCHANGE.test(p.name) && !BRIDGED.test(p.name);
 }
 
 function score(p: SnapshotProtocol, asOf: string, model: ModelConstants, onWatch: boolean) {
