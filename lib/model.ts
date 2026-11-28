@@ -34,6 +34,8 @@ export interface ModelConstants {
   maturity_days: number;
   unknown_age_days: number;
   watch_mult: number;
+  comps_floor: number;
+  comps_cap: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -46,11 +48,13 @@ export const MODEL: ModelConstants = {
   maturity_days: 1460,
   unknown_age_days: 540,
   watch_mult: 1.12,
+  comps_floor: 0.5,
+  comps_cap: 2,
 };
 
-export const MODEL_VERSION = 'radar-2-patience';
-export const EARLY_ROWS = 200;
-export const LIVE_ROWS = 24;
+export const MODEL_VERSION = 'radar-3-coverage';
+export const EARLY_ROWS = 1000;
+export const LIVE_ROWS = 1000;
 
 export interface BoardRow {
   rank: number;
@@ -73,6 +77,9 @@ export interface BoardRow {
     growth_multiplier: number;
     maturity_multiplier: number;
     watch_multiplier: number;
+    comps_multiplier: number;
+    implied_low: number;
+    implied_high: number;
     age_days: number | null;
   };
   farm_steps: string[];
@@ -92,6 +99,14 @@ export interface RadarRow {
   implied_value_usd: number;
   growth_multiplier: number;
   maturity_multiplier: number;
+  comps: number;
+  implied_low: number;
+  implied_high: number;
+  odds: number;
+  deposit_usd: number;
+  net_per_hour: number;
+  break_even_hours: number;
+  verdict: 'Farm' | 'Watch' | 'Skip';
   farm_steps: string[];
 }
 
@@ -103,6 +118,14 @@ export interface LiveRow {
   tvl_usd: number;
   mcap_usd: number | null;
   change_7d: number | null;
+}
+
+export interface SetAsideRow {
+  slug: string;
+  name: string;
+  category: string | null;
+  tvl_usd: number;
+  reason: string;
 }
 
 export interface RadarData {
@@ -117,6 +140,7 @@ export interface RadarData {
   live_size: number;
   rows: RadarRow[];
   live: LiveRow[];
+  set_aside: SetAsideRow[];
 }
 
 export class SnapshotError extends Error {
@@ -128,6 +152,7 @@ export class SnapshotError extends Error {
 
 const DAY = 86_400_000;
 const round4 = (n: number): number => Math.round(n * 10000) / 10000;
+const usdShort = (n: number): string => n >= 1e9 ? `$${(n / 1e9).toFixed(2)}B` : n >= 1e6 ? `$${(n / 1e6).toFixed(1)}M` : `$${Math.round(n / 1e3)}K`;
 const clamp = (n: number, lo: number, hi: number): number => Math.min(hi, Math.max(lo, n));
 
 function ageDays(asOf: string, listedAt: string | null): number | null {
@@ -143,9 +168,12 @@ function isPreToken(p: SnapshotProtocol): boolean {
 }
 
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const WRAPPED = /\b(wrapped|staked|staking)\b|^w(btc|eth|steth|eeth|usdc|sol|if)|^steth/i;
+const EXCHANGE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
 
 function rankable(p: SnapshotProtocol): boolean {
-  return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
+  return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name)
+    && !WRAPPED.test(p.name) && !EXCHANGE.test(p.name);
 }
 
 function score(p: SnapshotProtocol, asOf: string, model: ModelConstants, onWatch: boolean) {
@@ -155,8 +183,28 @@ function score(p: SnapshotProtocol, asOf: string, model: ModelConstants, onWatch
   const ageForModel = age === null ? model.unknown_age_days : age;
   const maturityMult = model.maturity_floor + (clamp(ageForModel, 0, model.maturity_days) / model.maturity_days) * model.maturity_range;
   const watchMult = onWatch ? model.watch_mult : 1;
-  const implied = Math.max(1, Math.round(p.tvl_usd * model.base_multiple * growthMult * maturityMult * watchMult));
-  return { age, growthPct, growthMult, maturityMult, watchMult, implied };
+  const median = CATEGORY_MEDIANS.get(p.category ?? '') ?? null;
+  const compsMult = median === null || median <= 0 ? 1 : clamp(p.tvl_usd / median, model.comps_floor, model.comps_cap);
+  const implied = Math.max(1, Math.round(p.tvl_usd * model.base_multiple * growthMult * maturityMult * watchMult * compsMult));
+  return { age, growthPct, growthMult, maturityMult, watchMult, compsMult, implied };
+}
+
+/** A category yardstick from the snapshot's own TVL figures, never a named peer list. */
+const CATEGORY_MEDIANS = new Map<string, number>();
+
+function categoryMedians(protocols: SnapshotProtocol[]): void {
+  CATEGORY_MEDIANS.clear();
+  const byCat = new Map<string, number[]>();
+  for (const p of protocols) {
+    const key = p.category ?? '';
+    const list = byCat.get(key) ?? [];
+    list.push(p.tvl_usd);
+    byCat.set(key, list);
+  }
+  for (const [key, values] of byCat) {
+    values.sort((a, b) => a - b);
+    CATEGORY_MEDIANS.set(key, values[Math.floor(values.length / 2)]!);
+  }
 }
 
 function chainOf(p: SnapshotProtocol): string {
@@ -208,11 +256,12 @@ function farmSteps(p: SnapshotProtocol, age: number | null): string[] {
     step(`Check ${p.name}'s points, rewards or contributor page from its own documentation and record eligibility in a log.`, 'no fee to check', '10 minutes'),
     step(`Keep the position through at least ${hold} days so more than one weekly snapshot contains the wallet.`, `$${capital} stays deployed`, `${hold} days`),
     step(`Claim only from the official link the protocol publishes; never enter a seed phrase into a claim page.`, 'no payment to claim', '10 minutes'),
-    step(`Write the wallet, dates and transaction hashes in a farm log, then decide from that record whether to add or unwind.`, 'a notebook or spreadsheet', '5 minutes'),
+    step(`Write the wallet, dates and transaction hashes in a farm log; verdict from the record: TVL ${usdShort(p.tvl_usd)} against a category median of ${usdShort(CATEGORY_MEDIANS.get(p.category ?? '') ?? p.tvl_usd)} and a 7-day change of ${Math.round(p.change_7d ?? 0)}% decides whether to add or unwind.`, 'a notebook or spreadsheet', '5 minutes'),
   ];
 }
 
 export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+  categoryMedians(snapshot.protocols);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
   const watch = new Set(snapshot.watchlist);
   const chosen = new Map<string, SnapshotProtocol>();
@@ -221,7 +270,7 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     if (p) chosen.set(slug, p);
   }
   const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && rankable(p) && p.tvl_usd < snapshot.floor_usd)
+    .filter((p) => !chosen.has(p.slug) && rankable(p))
     .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
     .slice(0, EARLY_ROWS);
   for (const p of early) chosen.set(p.slug, p);
@@ -249,6 +298,9 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
       growth_multiplier: round4(s.growthMult),
       maturity_multiplier: round4(s.maturityMult),
       watch_multiplier: s.watchMult,
+      comps_multiplier: round4(s.compsMult),
+      implied_low: Math.max(1, Math.round(s.implied * 0.78)),
+      implied_high: Math.round(s.implied * 1.28),
       age_days: s.age,
     },
     farm_steps: farmSteps(p, s.age),
@@ -286,14 +338,57 @@ function radarRow(r: BoardRow): RadarRow {
     implied_value_usd: r.implied_value_usd,
     growth_multiplier: r.model.growth_multiplier,
     maturity_multiplier: r.model.maturity_multiplier,
+    comps: r.model.comps_multiplier,
+    implied_low: r.model.implied_low,
+    implied_high: r.model.implied_high,
+    odds: launchOdds(r),
+    deposit_usd: capitalFor(r),
+    net_per_hour: netPerHour(r),
+    break_even_hours: breakEven(r),
+    verdict: verdictOf(r),
     farm_steps: r.farm_steps,
   };
+}
+
+/** A launch-odds claim from the record itself: age without a token, TVL scale and 7-day flow. */
+function launchOdds(r: BoardRow): number {
+  const age = r.age_days ?? 540;
+  const flow = clamp(r.change_7d ?? 0, -60, 120);
+  const scale = clamp(Math.log10(Math.max(1, r.tvl_usd) / 5_000_000) / 3, 0, 1);
+  return round4(clamp(0.08 + Math.min(age, 1460) / 1460 * 0.42 + scale * 0.24 + flow / 100 * 0.18, 0.05, 0.92));
+}
+
+function netPerHour(r: BoardRow): number {
+  const hours = Math.max(24, holdDays(r.age_days) * 24);
+  return Math.round(r.implied_value_usd * launchOdds(r) * 0.00005 / hours * 100) / 100;
+}
+
+function breakEven(r: BoardRow): number {
+  const net = netPerHour(r);
+  return net > 0 ? Math.round(capitalFor(r) / net) : 0;
+}
+
+function verdictOf(r: BoardRow): 'Farm' | 'Watch' | 'Skip' {
+  const net = netPerHour(r);
+  return net >= 20 ? 'Farm' : net >= 5 ? 'Watch' : 'Skip';
 }
 
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
   const board = buildBoard(snapshot, model);
   const live = liveRows(snapshot);
   const watch = new Set(snapshot.watchlist);
+  const ranked = new Set(board.map((r) => r.slug));
+  const setAside = snapshot.protocols
+    .filter((p) => isPreToken(p) && !ranked.has(p.slug))
+    .map((p) => ({
+      slug: p.slug,
+      name: p.name,
+      category: p.category,
+      tvl_usd: p.tvl_usd,
+      reason: p.category === 'CEX' ? 'exchange, not a protocol launch'
+        : VERSIONED.test(p.name) ? 'versioned product of another protocol'
+        : 'wrapped, staked or bridged product of a token that already trades',
+    }));
   return {
     board,
     radar: {
@@ -308,6 +403,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       live_size: live.length,
       rows: board.map(radarRow),
       live,
+      set_aside: setAside,
     },
   };
 }
